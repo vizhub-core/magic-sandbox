@@ -93,7 +93,7 @@ export function generateInterceptorScript(
     }
 
     // Helper: resolve a proxied request via postMessage to parent
-    function __proxyFetch(url, normalizedUrl, method) {
+    function __proxyFetch(url, normalizedUrl, method, signal) {
       if (String(method || 'GET').toUpperCase() !== 'GET') {
         return Promise.resolve({
           ok: false, status: 405, statusText: 'Method Not Allowed', url: url,
@@ -105,10 +105,17 @@ export function generateInterceptorScript(
       }
       return new Promise(function(resolve, reject) {
         var requestId = Math.random().toString(36).slice(2);
-        var timedOut = false;
-        var timeoutId = setTimeout(function() {
-          timedOut = true;
+        function cleanup() {
+          clearTimeout(timeoutId);
           window.removeEventListener('message', handler);
+          if (signal) signal.removeEventListener('abort', abort);
+        }
+        function abort() {
+          cleanup();
+          reject(new DOMException('Media source replaced', 'AbortError'));
+        }
+        var timeoutId = setTimeout(function() {
+          cleanup();
           resolve({
             ok: false, status: 504, statusText: 'Proxy Timeout',
             url: url,
@@ -119,13 +126,12 @@ export function generateInterceptorScript(
           });
         }, ${timeoutVal});
         function handler(event) {
-          if (timedOut) return;
           if (event.source === window.parent && event.data && event.data.type === 'proxyResponse' && event.data.requestId === requestId) {
-            clearTimeout(timeoutId);
-            window.removeEventListener('message', handler);
+            cleanup();
             resolve(__proxyResult(url, event.data));
           }
         }
+        if (signal) signal.addEventListener('abort', abort, { once: true });
         window.addEventListener('message', handler);
         window.parent.postMessage({
           type: 'proxyRequest',
@@ -180,7 +186,19 @@ export function generateInterceptorScript(
       return URL.createObjectURL(await response.blob());
     };
 
-    // Only audio/video and source elements are intercepted; no arbitrary URLs.
+    // The parent still owns path authorization and byte limits. A content type
+    // alone does not prove a payload is raster data (browsers may sniff it).
+    async function isRaster(blob) {
+      if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(blob.type) ||
+          !blob.size || blob.size > 10 * 1024 * 1024) return false;
+      var bytes = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+      var text = String.fromCharCode.apply(null, bytes);
+      if (blob.type === 'image/png') return [137,80,78,71,13,10,26,10].every(function(b,i) { return bytes[i] === b; });
+      if (blob.type === 'image/jpeg') return bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255;
+      if (blob.type === 'image/gif') return /^(GIF87a|GIF89a)/.test(text);
+      return text.slice(0,4) === 'RIFF' && text.slice(8,12) === 'WEBP';
+    }
+    // Only native media and img[src] elements; no arbitrary URLs.
     const nativeSet = Element.prototype.setAttribute;
     const nativeRemove = Element.prototype.removeAttribute;
     const mediaStates = new WeakMap();
@@ -188,11 +206,12 @@ export function generateInterceptorScript(
     let mediaDisposed = false;
     const marker = 'data-magic-sandbox-src';
     function isMedia(element) {
-      return element instanceof HTMLMediaElement || element instanceof HTMLSourceElement;
+      return element instanceof HTMLMediaElement || element instanceof HTMLSourceElement || element instanceof HTMLImageElement;
     }
     function clearMedia(element) {
       var state = mediaStates.get(element);
-      if (state && state.url) {
+      if (state && state.controller) state.controller.abort();
+      if (state && state.url && !state.released) {
         URL.revokeObjectURL(state.url);
         liveURLs.delete(state.url);
       }
@@ -206,19 +225,36 @@ export function generateInterceptorScript(
         return;
       }
       nativeRemove.call(element, 'src');
-      var state = {};
+      var image = element instanceof HTMLImageElement;
+      var state = { value: value, controller: new AbortController() };
       mediaStates.set(element, state);
-      state.pending = __proxyFetch(value, path, 'GET').then(async function(response) {
+      state.pending = __proxyFetch(value, path, 'GET', state.controller.signal).then(async function(response) {
         if (mediaDisposed || mediaStates.get(element) !== state) return;
         if (!response.ok) throw new Error('Media proxy failed: ' + response.status);
         var blob = await response.blob();
-        if (!/^(audio|video)\\//i.test(blob.type) && blob.type !== 'application/ogg') {
+        if (image ? !(await isRaster(blob)) : !/^(audio|video)\\//i.test(blob.type) && blob.type !== 'application/ogg') {
           throw new Error('Unsupported media MIME type');
         }
         if (mediaDisposed || mediaStates.get(element) !== state) return;
         var url = URL.createObjectURL(blob);
         state.url = url;
         liveURLs.add(url);
+        if (image) {
+          // A detached new Image() can be used solely for drawing to canvas.
+          // Its decoded pixels survive release of the backing URL.
+          function releaseImage(event) {
+            if (mediaStates.get(element) !== state || state.released || !element.complete ||
+                element.getAttribute('src') !== url) return;
+            if ((event.type === 'error' && !element.naturalWidth) ||
+                (event.type === 'load' && !element.isConnected)) {
+              URL.revokeObjectURL(url);
+              liveURLs.delete(url);
+              state.released = true;
+            }
+          }
+          element.addEventListener('load', releaseImage, { capture: true, signal: state.controller.signal });
+          element.addEventListener('error', releaseImage, { capture: true, signal: state.controller.signal });
+        }
         nativeSet.call(element, 'src', url);
         if (element instanceof HTMLSourceElement &&
             element.parentElement instanceof HTMLMediaElement) element.parentElement.load();
@@ -242,7 +278,7 @@ export function generateInterceptorScript(
       }
       nativeRemove.call(this, name);
     };
-    [HTMLMediaElement.prototype, HTMLSourceElement.prototype].forEach(function(proto) {
+    [HTMLMediaElement.prototype, HTMLSourceElement.prototype, HTMLImageElement.prototype].forEach(function(proto) {
       var descriptor = Object.getOwnPropertyDescriptor(proto, 'src');
       if (!descriptor || !descriptor.configurable) return;
       Object.defineProperty(proto, 'src', {
@@ -253,6 +289,18 @@ export function generateInterceptorScript(
         }
       });
     });
+    const nativeDecode = HTMLImageElement.prototype.decode;
+    if (nativeDecode) HTMLImageElement.prototype.decode = function() {
+      var element = this;
+      var state = mediaStates.get(element);
+      if (!state || state.url) return nativeDecode.call(element);
+      return state.pending.then(function() {
+        if (mediaStates.get(element) !== state || !state.url) {
+          throw new DOMException('Image unavailable or replaced', 'EncodingError');
+        }
+        return nativeDecode.call(element);
+      });
+    };
     const NativeAudio = window.Audio;
     window.Audio = function Audio(src) {
       var audio = new NativeAudio();
@@ -283,12 +331,28 @@ export function generateInterceptorScript(
     function scanMedia(node) {
       if (node.nodeType !== 1) return;
       hydrateMedia(node);
-      node.querySelectorAll('audio[' + marker + '],video[' + marker + '],source[' + marker + ']').forEach(hydrateMedia);
+      node.querySelectorAll('audio[' + marker + '],video[' + marker + '],source[' + marker + '],img[' + marker + ']').forEach(hydrateMedia);
+    }
+    function detachImage(image) {
+      var state = mediaStates.get(image);
+      if (!state || image.isConnected) return; // An in-document move is not an unmount.
+      clearMedia(image);
+      nativeRemove.call(image, 'src');
+      // Rehydrate on reinsertion without exposing the original URL to the browser.
+      nativeSet.call(image, marker, state.value);
+    }
+    function releaseRemovedImages(node) {
+      if (node.nodeType !== 1 || node.isConnected) return;
+      if (node instanceof HTMLImageElement) detachImage(node);
+      node.querySelectorAll('img').forEach(detachImage);
     }
     const mediaObserver = new MutationObserver(function(records) {
       records.forEach(function(record) {
         if (record.type === 'attributes') hydrateMedia(record.target);
-        else record.addedNodes.forEach(scanMedia);
+        else {
+          record.removedNodes.forEach(releaseRemovedImages);
+          record.addedNodes.forEach(scanMedia);
+        }
       });
     });
     mediaObserver.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: [marker] });

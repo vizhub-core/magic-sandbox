@@ -31,7 +31,7 @@ Originally extracted from the [Blockbuilder Project](https://github.com/enjalot/
 - **Protocol Fix**: Converts protocol-less (//example.com) and http:// asset URLs in `<link href>`, `<script src>`, and `<img src>` to HTTPS
 - **Multiple File Types**: Supports HTML, CSS, JavaScript, XML, CSV, and other file formats
 - **ProxyRoute API**: Forward matching file requests to the parent window via postMessage for runtime dataset resolution
-- **Binary and Media Assets**: Proxied routes can deliver binary bodies (audio, images, and other bytes) and resolve audio/video sources; see [Binary and media assets](#binary-and-media-assets)
+- **Binary and Media Assets**: Proxied routes can deliver binary bodies (audio, images, and other bytes) and resolve raster image and audio/video sources; see [Binary and media assets](#binary-and-media-assets)
 
 ## Installation
 
@@ -119,7 +119,7 @@ magic-sandbox supports **proxy routes** — a mechanism to forward file requests
 interface ProxyRoute {
   /** File path patterns that should be proxied (e.g., "/data/*", "data.csv") */
   paths: string[];
-  /** Opt-in audio/video source resolution for matching virtual paths. */
+  /** Opt-in raster image and audio/video source resolution for matching virtual paths. */
   media?: boolean;
 }
 ```
@@ -301,16 +301,17 @@ const context = new AudioContext();
 const decoded = await context.decodeAudioData(buffer);
 ```
 
-### Audio and video
+### Native images, audio and video
 
 For media-enabled routes, matching `src` values are resolved to Blob URLs in these cases:
 
 - literal `src` attributes in the initial HTML, including `<source>` children
 - dynamic `.src` assignments
 - `setAttribute("src", ...)`
-- `new Audio(path)`
+- `new Audio(path)` and `new Image().src = path`
 
 ```html
+<img alt="Team logo" src="/assets/logo.png" />
 <audio controls preload="metadata" src="/assets/audio/letter-a.mp3"></audio>
 <audio controls>
   <source src="/assets/audio/letter-a.mp3" type="audio/mpeg" />
@@ -329,11 +330,12 @@ Notes:
 - Static rewriting covers ordinary literal HTML media attributes. It is not a general HTML parser.
 - Media loading is asynchronous. Preload before a user gesture to avoid browser autoplay restrictions.
 - Playback codecs are browser-dependent.
-- Only audio/video MIME types (and `application/ogg`) are accepted as automatic media sources.
+- For `<img src>`, the parent must authorize the virtual path and return matching PNG, JPEG, GIF or WebP bytes with the corresponding `image/*` MIME. Invalid signatures, other MIME types, errors, and images over 10 MiB do not receive a Blob URL. The parent must still enforce its own access, size and content policies before transferring data. `supportsRasterMediaProxy` is exported for hosts that need to detect this capability.
+- Audio/video sources continue to accept audio/video MIME types and `application/ogg`.
 - Unmatched and external URLs keep native behavior.
-- Object URLs managed by the media interceptor are revoked on source replacement, source removal, or page teardown. Detached audio elements can still play.
+- Object URLs managed by the media interceptor are revoked on source replacement, source removal, or page teardown. Unmounted images release pending requests and Blob URLs; reinserting an image reads its original route again. Detached `new Image()` instances retain decoded pixels, not a live Blob URL after load. Detached audio elements can still play.
 - The whole asset is buffered in the iframe. Use bounded assets, not large streaming media.
-- The embedder should limit file sizes and permit the appropriate `blob:` media sources in its CSP.
+- The embedder should limit file sizes and already permit the appropriate `blob:` sources in its CSP (`img-src` for images). This library does not change CSP.
 
 ### Other asset types
 
@@ -348,7 +350,7 @@ URL.revokeObjectURL(url);
 
 ### Not provided
 
-- CSS `url()` rewriting and arbitrary resource interception
+- `srcset`/`<picture>` selection, CSS `url()`, SVG or sprites, and arbitrary resource interception
 - HTTP `Range` streaming
 - Binary local file bundling
 - VizHub project upload and storage

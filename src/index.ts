@@ -4,6 +4,9 @@ import { generateInterceptorScript } from "./generateInterceptorScript.js";
 
 export type { FileCollection } from "@vizhub/viz-types";
 
+/** Capability marker for hosts negotiating the native raster proxy. */
+export const supportsRasterMediaProxy = true as const;
+
 /**
  * A proxy route tells magic-sandbox to forward matching file requests
  * to the parent window via postMessage instead of serving inlined content.
@@ -12,7 +15,7 @@ export type { FileCollection } from "@vizhub/viz-types";
 export interface ProxyRoute {
   /** File path patterns that should be proxied (e.g., "/data/*", "data.csv") */
   paths: string[];
-  /** Opt in to resolving audio/video src paths through the binary proxy. */
+  /** Opt in to resolving raster image and audio/video src paths through the binary proxy. */
   media?: boolean;
 }
 
@@ -77,7 +80,7 @@ function rewriteMediaSources(html: string, routes: ProxyRoute[]): string {
         rawTag = kind;
         return tag;
       }
-      if (closing || !/^(audio|video|source)$/.test(kind)) return tag;
+      if (closing || !/^(audio|video|source|img)$/.test(kind)) return tag;
       // Parse complete attributes rather than matching src inside quoted values.
       const head = name[0];
       const tail = tag.slice(head.length);
