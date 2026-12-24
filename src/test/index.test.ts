@@ -542,6 +542,19 @@ describe("Binary project assets in opaque iframe", () => {
               (window as unknown as { assetRequests: string[] }).assetRequests,
           ),
         ).toEqual(Array(5).fill("/assets/tone.wav"));
+        await frame.evaluate(() => {
+          const play = document.createElement("button");
+          play.id = "play";
+          play.textContent = "Play";
+          play.onclick = () => {
+            void document.querySelector("audio")!.play();
+          };
+          document.body.append(play);
+        });
+        await frame.click("#play");
+        await frame.waitForFunction(
+          () => document.querySelector("audio")!.currentTime > 0,
+        );
       },
     );
   });
